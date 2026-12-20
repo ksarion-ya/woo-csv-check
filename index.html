@@ -1,0 +1,160 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="description" content="Проверка CSV перед импортом товаров в WooCommerce: ошибки в ценах, SKU, типах и вариациях. Файл не отправляется на сервер.">
+<link rel="canonical" href="https://ksarion-ya.github.io/woo-csv-check/">
+<title>Проверка CSV для WooCommerce — до импорта</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#11151f;color:#eef3ff;font:16px 'Segoe UI',system-ui,sans-serif;line-height:1.5}
+main{max-width:860px;margin:0 auto;padding:32px 5%}h1{font-size:28px;margin:0 0 8px}h2{font-size:18px;color:#a6b3cc;font-weight:600;margin:28px 0 8px}
+p.lead{color:#a6b3cc;margin:0 0 20px}
+textarea{width:100%;min-height:180px;background:#1b2233;color:#eef3ff;border:1px solid #2c3750;border-radius:10px;padding:12px;font:14px Consolas,monospace;resize:vertical}
+input[type=file]{color:#a6b3cc;margin:8px 0}
+button{background:#3d6cff;color:#fff;border:0;border-radius:10px;padding:12px 20px;font-weight:600;font-size:16px;font-family:inherit;cursor:pointer}button:hover{background:#2f59e6}
+button.ghost{background:#1b2233;color:#a6b3cc;border:1px solid #2c3750}
+.row{display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin:12px 0}
+.stats{display:flex;gap:10px;flex-wrap:wrap;margin:16px 0}.stat{background:#1b2233;border-radius:10px;padding:10px 14px}.stat b{display:block;font-size:22px}
+.stat.err b{color:#ff7b7b}.stat.warn b{color:#f5c26b}.stat.ok b{color:#7fe0a0}
+table{width:100%;border-collapse:collapse;font-size:14px;margin-top:8px}th,td{text-align:left;padding:8px 10px;border-bottom:1px solid #222b40;vertical-align:top}
+th{color:#a6b3cc;font-weight:600}td.lvl-error{color:#ff7b7b;white-space:nowrap}td.lvl-warn{color:#f5c26b;white-space:nowrap}
+details{background:#1b2233;border-radius:10px;padding:12px 16px;margin-top:24px;color:#a6b3cc}summary{cursor:pointer;color:#eef3ff}
+a{color:#7fa6ff}footer{margin-top:32px;color:#6d7a95;font-size:14px}
+</style>
+</head>
+<body>
+<main>
+<h1>Проверка CSV перед импортом в WooCommerce</h1>
+<p class="lead">Найдёт ошибки в файле до импорта: пустые названия, дубли SKU, цены с запятой, неверные типы и статусы, вариации без родителя. Файл не покидает ваш компьютер.</p>
+
+<h2>Файл или текст</h2>
+<input type="file" id="file" accept=".csv,text/csv">
+<textarea id="src" placeholder="Вставьте содержимое CSV сюда"></textarea>
+<div class="row"><button id="check">Проверить</button><button class="ghost" id="sample">Пример</button></div>
+
+<div id="out"></div>
+
+<details>
+<summary>Что проверяется</summary>
+<ul>
+<li>Обязательные колонки: Name и SKU. Без них импорт обновит товары неверно.</li>
+<li>Одинаковое число полей в каждой строке и закрытые кавычки.</li>
+<li>Цены, вес и остаток: только число с точкой, без пробелов и знака валюты. Скидка не выше обычной цены.</li>
+<li>Type: simple, variable, grouped, external, variation. Published: 0, 1, -1 или 2. Stock status: instock, outofstock, onbackorder.</li>
+<li>Дубли SKU и вариации, у которых родитель не найден среди SKU вариативных товаров.</li>
+<li>Картинки и ссылки должны начинаться с http:// или https://.</li>
+</ul>
+<p>Проверка опирается на стандартный формат экспорта WooCommerce. Расширения вашего магазина могут добавлять свои колонки, их проверка не затрагивает.</p>
+</details>
+
+<footer>Проверка работает в браузере, данные никуда не отправляются. Сверяйте результат с тестовым импортом на копии магазина.</footer>
+</main>
+
+<script>
+// core
+function parseCSV(text){
+  if(text.charCodeAt(0)===0xFEFF)text=text.slice(1);
+  const rows=[];let row=[],f='',q=false,line=1,rowLine=1;
+  for(let i=0;i<text.length;i++){
+    const c=text[i];
+    if(q){
+      if(c==='"'){if(text[i+1]==='"'){f+='"';i++}else q=false}
+      else{if(c==='\n')line++;f+=c}
+    }else if(c==='"')q=true;
+    else if(c===','){row.push(f);f=''}
+    else if(c==='\r'){}
+    else if(c==='\n'){row.push(f);rows.push({cells:row,line:rowLine});row=[];f='';line++;rowLine=line}
+    else f+=c;
+  }
+  const unclosed=q;
+  if(f.length||row.length){row.push(f);rows.push({cells:row,line:rowLine})}
+  return {rows:rows.filter(r=>!(r.cells.length===1&&r.cells[0].trim()==='')),unclosed};
+}
+const TYPES=['simple','variable','grouped','external','variation'];
+const PUB=['0','1','-1','2'];
+const STOCK=['instock','outofstock','onbackorder'];
+const NUM=/^\d+(\.\d+)?$/;
+function validate(text){
+  const issues=[];
+  const add=(level,line,col,msg)=>issues.push({level,line,col,msg});
+  const {rows,unclosed}=parseCSV(text);
+  if(unclosed)add('error',0,'','Незакрытая кавычка: часть файла может склеиться в одну ячейку.');
+  if(!rows.length){add('error',0,'','Файл пуст.');return {issues,count:0}}
+  const head=rows[0].cells.map(h=>h.trim());
+  const idx={};head.forEach((h,i)=>{idx[h.toLowerCase()]=i});
+  const has=k=>idx[k.toLowerCase()]!==undefined;
+  if(!has('Name'))add('error',rows[0].line,'Name','Нет колонки Name.');
+  if(!has('SKU'))add('error',rows[0].line,'SKU','Нет колонки SKU: товары нельзя будет обновлять без дублей.');
+  const get=(r,k)=>{const i=idx[k.toLowerCase()];return i===undefined?'':(r.cells[i]||'').trim()};
+  const skus=new Map();
+  const parents=new Set();
+  const data=rows.slice(1);
+  for(const r of data)if(get(r,'Type').toLowerCase()==='variable'&&get(r,'SKU'))parents.add(get(r,'SKU'));
+  let products=0;
+  for(const r of data){
+    const L=r.line;
+    if(r.cells.length!==head.length)add('error',L,'',`Полей ${r.cells.length}, а колонок ${head.length}. Проверьте запятые и кавычки.`);
+    const type=get(r,'Type').toLowerCase();
+    const sku=get(r,'SKU');
+    const name=get(r,'Name');
+    if(type&&!TYPES.includes(type))add('error',L,'Type',`Неизвестный тип «${type}».`);
+    if(type!=='variation')products++;
+    if(type!=='variation'&&!name)add('error',L,'Name','Пустое название.');
+    if(sku){
+      if(skus.has(sku))add('error',L,'SKU',`SKU «${sku}» уже есть в строке ${skus.get(sku)}.`);
+      else skus.set(sku,L);
+    }else if(type!=='variation')add('warn',L,'SKU','Пустой SKU: товар не сможет обновляться при повторном импорте.');
+    if(type==='variation'){
+      const p=get(r,'Parent');
+      if(!p)add('error',L,'Parent','Вариация без родительского SKU.');
+      else if(!parents.has(p))add('error',L,'Parent',`Родитель «${p}» не найден среди вариативных товаров.`);
+    }
+    const reg=get(r,'Regular price'),sale=get(r,'Sale price');
+    for(const [k,v] of [['Regular price',reg],['Sale price',sale],['Weight',get(r,'Weight')],['Stock',get(r,'Stock')]]){
+      if(!v)continue;
+      if(/[,\s]/.test(v)||/[₽$€£]|руб/i.test(v))add('error',L,k,`«${v}»: используйте точку и только число, без пробелов и знаков.`);
+      else if(!NUM.test(v))add('error',L,k,`«${v}» не похоже на число.`);
+    }
+    if(reg&&sale&&NUM.test(reg)&&NUM.test(sale)&&+sale>=+reg)add('warn',L,'Sale price','Скидочная цена не ниже обычной.');
+    const pub=get(r,'Published');
+    if(pub&&!PUB.includes(pub))add('error',L,'Published',`Допустимо 0, 1, -1 или 2, а не «${pub}».`);
+    const st=get(r,'Stock status').toLowerCase();
+    if(st&&!STOCK.includes(st))add('error',L,'Stock status',`Допустимо instock, outofstock или onbackorder, а не «${st}».`);
+    const imgs=get(r,'Images');
+    if(imgs)for(const u of imgs.split(',').map(s=>s.trim()).filter(Boolean))if(!/^https?:\/\//i.test(u)){add('warn',L,'Images',`Картинка «${u.slice(0,60)}» без http(s).`);break}
+  }
+  return {issues,count:products,rows:data.length};
+}
+// ui
+const $=id=>document.getElementById(id);
+const esc=s=>String(s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+function run(){
+  const text=$('src').value;
+  if(!text.trim()){$('out').innerHTML='<p>Вставьте файл или выберите его.</p>';return}
+  const {issues,count,rows}=validate(text);
+  const errs=issues.filter(i=>i.level==='error').length,warns=issues.length-errs;
+  const shown=issues.slice(0,300);
+  $('out').innerHTML=`<div class="stats">
+    <div class="stat"><b>${rows??0}</b>строк данных</div>
+    <div class="stat err"><b>${errs}</b>ошибок</div>
+    <div class="stat warn"><b>${warns}</b>предупреждений</div>
+    <div class="stat ok"><b>${errs?'Нет':'Да'}</b>можно импортировать</div></div>
+    ${issues.length?`<table><tr><th>Строка</th><th>Колонка</th><th>Проблема</th></tr>${shown.map(i=>`<tr><td>${i.line||'—'}</td><td>${esc(i.col)}</td><td class="lvl-${i.level}">${esc(i.msg)}</td></tr>`).join('')}</table>${issues.length>300?`<p>Показаны первые 300 из ${issues.length}.</p>`:''}`:'<p>Ошибок не найдено.</p>'}`;
+}
+$('check').onclick=run;
+$('file').onchange=async e=>{const f=e.target.files[0];if(!f)return;$('src').value=await f.text();run()};
+$('sample').onclick=()=>{
+  $('src').value=`ID,Type,SKU,Name,Published,Regular price,Sale price,Stock status,Categories,Images,Parent
+1,simple,MUG-01,"Кружка, 350 мл",1,490,,instock,Посуда,https://example.com/mug.jpg,
+2,simple,MUG-02,Кружка большая,1,"690,00",,instock,Посуда,,
+3,variable,TSHIRT,Футболка,1,1200,1500,instock,Одежда,,
+4,variation,TSHIRT-S,Футболка S,1,1200,,instock,Одежда,,TSHIRT
+5,variation,TSHIRT-M,Футболка M,1,1200,,instock,Одежда,,SHIRT
+6,simple,MUG-01,Чашка,3,800,900,maybe,Посуда,ftp://x/y.jpg,`;
+  run();
+};
+</script>
+</body>
+</html>
+
